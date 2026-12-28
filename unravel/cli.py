@@ -12,7 +12,8 @@ import sys
 
 from . import __version__
 from . import deobfuscate as deobfuscate_module
-from . import elf, entropy, hexdump, magic, pe, strings, xor
+from . import elf, entropy, hexdump, magic, pe, rules, shellcode
+from . import strings, xor
 
 PROG = "unravel"
 
@@ -162,8 +163,10 @@ def build_parser():
     p = _subcommand(
         sub, "pe", "parse a Windows PE header",
         "Parse PE headers: machine, timestamp, characteristics, "
-        "section table with per-section entropy, and imported DLL "
-        "names. The file is read, never executed.",
+        "section table with per-section entropy, imported DLLs and "
+        "functions with an imphash-style import hash, resources, "
+        "and overlay data past the last section. The file is read, "
+        "never executed.",
         ["unravel pe sample.exe", "unravel pe sample.dll --json"])
     p.add_argument("path", help="PE file to inspect, or - for stdin")
 
@@ -200,6 +203,36 @@ def build_parser():
     p.add_argument("path", help="file to inspect, or - for stdin")
     p.add_argument("--top", type=int, default=5, metavar="N",
                    help="candidates to show (default: 5)")
+
+    p = _subcommand(
+        sub, "rules", "match YARA-lite rules against a file",
+        "Match a small documented subset of YARA against a sample: "
+        "ascii/wide/nocase text strings, hex strings with ?? "
+        "wildcards, and boolean conditions (and/or/not, any/all of "
+        "them). Not a full YARA implementation: no regexes or "
+        "modules. Exit code is 0 whether or not a rule matches; "
+        "check the output or --json.",
+        ["unravel rules rules.txt sample.exe",
+         "unravel rules rules.txt sample.exe --json"])
+    p.add_argument("rule_file", help="file containing YARA-lite rules")
+    p.add_argument("path", help="sample file to inspect, or - for stdin")
+
+    p = _subcommand(
+        sub, "shellcode", "scan for shellcode byte patterns",
+        "Heuristic scan for shellcode patterns: GetPC sequences "
+        "(call/pop, jmp/call/pop, fnstenv/fldenv), egghunter "
+        "signatures (NtAccessCheck int 2e core, SEH fs:[0] setup), "
+        "and long NOP sleds including multi-byte NOP equivalents. "
+        "Hits are places to look in a disassembler, not verdicts: "
+        "compilers and data can produce these bytes.",
+        ["unravel shellcode blob.bin",
+         "unravel shellcode blob.bin --min-nop-length 8 --json"])
+    p.add_argument("path", help="file to inspect, or - for stdin")
+    p.add_argument("--min-nop-length", type=int,
+                   default=shellcode.DEFAULT_MIN_NOP_LENGTH, metavar="N",
+                   help="minimum NOP sled length in bytes "
+                        "(default: %d)"
+                        % shellcode.DEFAULT_MIN_NOP_LENGTH)
     return parser
 
 
@@ -312,6 +345,7 @@ def _cmd_pe(args):
         ("image base", result["image_base"] or "(unknown)"),
         ("subsystem", result["subsystem"] or "(unknown)"),
         ("sections", result["num_sections"]),
+        ("imphash", result["imphash"] or "(no imported functions)"),
     ])
     if result["sections"]:
         print("\nsections:")
@@ -324,8 +358,40 @@ def _cmd_pe(args):
               ",".join(section["characteristics"]))
              for section in result["sections"]],
             right_align=(2, 3, 4))
+    overlay = result["overlay"]
+    if overlay:
+        print("\noverlay: %d bytes at offset 0x%x, entropy %.4f%s"
+              % (overlay["size"], overlay["offset"],
+                 overlay["entropy"],
+                 ", starts with %s" % overlay["magic"]
+                 if overlay["magic"] else ""))
+    else:
+        print("\noverlay: none")
+    if result["resources"]:
+        print("\nresources (%d):" % len(result["resources"]))
+        _table(
+            ["type", "id", "language", "data RVA", "size", "entropy"],
+            [(resource["type"], resource["id"],
+              "0x%04x" % resource["language"]
+              if isinstance(resource["language"], int)
+              else resource["language"],
+              "0x%x" % resource["data_rva"], resource["size"],
+              "%.4f" % resource["entropy"])
+             for resource in result["resources"]],
+            right_align=(4, 5))
     print("\nimported DLLs (%d):" % len(result["imports"]))
-    _bullets(result["imports"])
+    if not result["import_details"]:
+        _bullets(result["imports"])
+    for detail in result["import_details"]:
+        functions = detail["functions"]
+        print("  - %s (%d function%s)"
+              % (detail["dll"], len(functions),
+                 "" if len(functions) == 1 else "s"))
+        for function in functions:
+            if function["ordinal"] is not None:
+                print("      - ord%d" % function["ordinal"])
+            else:
+                print("      - %s" % (function["name"] or "(unnamed)"))
     if result["notes"]:
         print("notes:")
         _bullets(result["notes"])
@@ -420,6 +486,65 @@ def _cmd_xor(args):
     return 0
 
 
+def _cmd_rules(args):
+    try:
+        rule_text = _read_bytes(args.rule_file).decode("utf-8")
+    except UnicodeDecodeError:
+        print("%s: error: rule file is not valid UTF-8 text: %s"
+              % (PROG, args.rule_file), file=sys.stderr)
+        return 1
+    data = _read_bytes(args.path)
+    result = rules.scan(rule_text, data)
+    if args.json:
+        _emit_json(dict({"path": args.path, "size": len(data),
+                         "rule_file": args.rule_file}, **result))
+        return 0
+    _fields([("file", args.path),
+             ("size", "%d bytes" % len(data)),
+             ("rule file", args.rule_file),
+             ("matched", "%d of %d rule(s)"
+              % (result["matched_count"], result["count"]))])
+    for rule in result["rules"]:
+        print("\nrule %s: %s"
+              % (rule["name"], "MATCH" if rule["matched"] else "no match"))
+        print("  condition: %s" % rule["condition"])
+        _table(
+            ["id", "kind", "pattern", "offsets"],
+            [(entry["id"], entry["kind"]
+              + (",nocase" if entry["nocase"] else ""),
+              entry["pattern"],
+              ", ".join("0x%x" % offset for offset in entry["offsets"])
+              or "(none)")
+             for entry in rule["strings"]])
+    return 0
+
+
+def _cmd_shellcode(args):
+    if args.min_nop_length < 4:
+        return _usage_error("--min-nop-length must be at least 4")
+    data = _read_bytes(args.path)
+    result = shellcode.scan_shellcode(data, args.min_nop_length)
+    if args.json:
+        _emit_json(dict({"path": args.path}, **result))
+        return 0
+    _fields([("file", args.path),
+             ("size", "%d bytes" % len(data)),
+             ("findings", result["count"])])
+    if not result["findings"]:
+        print("\nno shellcode patterns found "
+              "(heuristic scan; absence proves nothing)")
+        return 0
+    print()
+    for finding in result["findings"]:
+        print("0x%08x  %-9s  %s (%d bytes)"
+              % (finding["offset"], finding["category"],
+                 finding["pattern"], finding["length"]))
+        print("  context @0x%x: %s"
+              % (finding["context_offset"], finding["context"]))
+    print("\nnote: %s" % result["note"])
+    return 0
+
+
 _HANDLERS = {
     "strings": _cmd_strings,
     "entropy": _cmd_entropy,
@@ -429,6 +554,8 @@ _HANDLERS = {
     "elf": _cmd_elf,
     "deobfuscate": _cmd_deobfuscate,
     "xor": _cmd_xor,
+    "rules": _cmd_rules,
+    "shellcode": _cmd_shellcode,
 }
 
 
