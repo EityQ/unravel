@@ -47,7 +47,8 @@ class TestHelpAndVersion(unittest.TestCase):
 
     def test_subcommand_help_has_examples(self):
         for command in ("strings", "entropy", "hexdump", "magic", "pe",
-                        "elf", "deobfuscate", "xor"):
+                        "elf", "deobfuscate", "xor", "rules",
+                        "shellcode"):
             with self.assertRaises(SystemExit) as ctx:
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     cli.main([command, "--help"])
@@ -191,6 +192,85 @@ class TestXORCommand(TempFileMixin, unittest.TestCase):
         code, _out, err = run(["xor", path, "--top", "0"])
         self.assertEqual(code, 2)
         self.assertIn("--top", err)
+
+
+class TestRulesShellcodeCommands(TempFileMixin, unittest.TestCase):
+    def test_rules_output_and_json(self):
+        sample = self.make_file(b"MZ\x00\x90 payload.bin here")
+        rule_file = self.make_file(
+            b'rule demo { strings: $a = "payload.bin" ascii '
+            b'$b = { 4D 5A ?? 90 } condition: $a and $b }')
+        code, out, _err = run(["rules", rule_file, sample])
+        self.assertEqual(code, 0)
+        self.assertIn("rule demo: MATCH", out)
+        self.assertIn("$a", out)
+        code, out, _err = run(["rules", rule_file, sample, "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["matched_rules"], ["demo"])
+        self.assertEqual(data["rules"][0]["strings"][1]["offsets"], [0])
+
+    def test_rules_no_match_is_still_success(self):
+        sample = self.make_file(b"nothing here")
+        rule_file = self.make_file(
+            b'rule demo { strings: $a = "absent" condition: $a }')
+        code, out, _err = run(["rules", rule_file, sample])
+        self.assertEqual(code, 0)
+        self.assertIn("no match", out)
+
+    def test_rules_parse_error_is_friendly(self):
+        sample = self.make_file(b"MZ")
+        rule_file = self.make_file(
+            b'rule demo {\n strings:\n $a = "unterminated\n}')
+        code, _out, err = run(["rules", rule_file, sample])
+        self.assertEqual(code, 1)
+        self.assertIn("line 3", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_shellcode_output_and_json(self):
+        blob = self.make_file(
+            b"\x90" * 20 + b"\xe8\x00\x00\x00\x00\x58")
+        code, out, _err = run(["shellcode", blob])
+        self.assertEqual(code, 0)
+        self.assertIn("NOP sled", out)
+        self.assertIn("call/pop", out)
+        self.assertIn("context @0x", out)
+        self.assertIn("heuristic", out)
+        code, out, _err = run(["shellcode", blob, "--json"])
+        data = json.loads(out)
+        self.assertEqual(data["counts"],
+                         {"nop_sled": 1, "getpc": 1})
+
+    def test_shellcode_validation_and_clean_file(self):
+        path = self.make_file(b"ordinary text, no patterns at all")
+        code, _out, err = run(
+            ["shellcode", path, "--min-nop-length", "2"])
+        self.assertEqual(code, 2)
+        self.assertIn("--min-nop-length", err)
+        code, out, _err = run(["shellcode", path])
+        self.assertEqual(code, 0)
+        self.assertIn("no shellcode patterns", out)
+
+    def test_pe_detailed_output_and_json(self):
+        try:
+            from test_pe_elf import build_pe_detailed
+        except ImportError:
+            from tests.test_pe_elf import build_pe_detailed
+        path = self.make_file(build_pe_detailed())
+        code, out, _err = run(["pe", path])
+        self.assertEqual(code, 0)
+        self.assertIn("imphash", out)
+        self.assertIn("overlay: 64 bytes", out)
+        self.assertIn("RT_RCDATA", out)
+        self.assertIn("CreateFileA", out)
+        self.assertIn("ord42", out)
+        code, out, _err = run(["pe", path, "--json"])
+        data = json.loads(out)
+        self.assertEqual(len(data["imphash"]), 32)
+        self.assertEqual(data["overlay"]["magic"], "ZIP")
+        self.assertEqual(data["resources"][0]["type"], "RT_RCDATA")
+        self.assertEqual(
+            data["import_details"][0]["functions"][2]["ordinal"], 42)
 
 
 if __name__ == "__main__":
