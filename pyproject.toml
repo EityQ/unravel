@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unravel"
+version = "0.1.0"
+description = "Static analysis and deobfuscation toolkit: strings, entropy, hexdump, magic bytes, PE/ELF headers, layered decoding, XOR brute force. Never executes the files it inspects."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "EityQ" }]
+
+[project.scripts]
+unravel = "unravel.cli:main"
+
+[tool.setuptools]
+packages = ["unravel"]
