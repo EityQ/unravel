@@ -213,6 +213,8 @@ stderr, never a traceback.
 
 ## Tests
 
+Full list of every test case: [TESTS.md](TESTS.md)
+
 108/108 tests passing.
 
 ```bash
